@@ -610,12 +610,13 @@ impl SessionTracker {
         session: &GlobalSystemMediaTransportControlsSession,
     ) -> Option<(i64, i64)> {
         // check for LastUpdatedTime as players that don't report timeline properties return an Ok() but everything is 0
+        // ?? LastUpdatedTime: -11644473600000ms
         if let Ok(timeline_properties) = session.GetTimelineProperties()
             && timeline_properties
                 .LastUpdatedTime()
                 .unwrap_or_default()
                 .universal_time
-                != 0
+                > 0
         {
             // Duration is in ns, convert to ms
             // some players dont report timeline properties, handle that with -1
@@ -627,17 +628,33 @@ impl SessionTracker {
                 .StartTime()
                 .map(|x| x.duration / 10000)
                 .unwrap_or(-1);
-
-            let duration = if end_time == -1 || start_time == -1 {
-                -1
-            } else {
-                end_time - start_time
-            };
+            let min_seek_time = timeline_properties
+                .MinSeekTime()
+                .map(|x| x.duration / 10000)
+                .unwrap_or(-1);
+            let max_seek_time = timeline_properties
+                .MaxSeekTime()
+                .map(|x| x.duration / 10000)
+                .unwrap_or(-1);
 
             let position = timeline_properties
                 .Position()
                 .map(|x| x.duration / 10000)
                 .unwrap_or(-1);
+
+            // check if all of them are invalid/zero
+            if end_time <= 0 && max_seek_time <= 0 && position <= 0 {
+                return None;
+            }
+
+            let duration = if end_time >= 0 && start_time >= 0 && end_time > start_time {
+                end_time - start_time
+            } else if max_seek_time >= 0 && min_seek_time >= 0 && max_seek_time > min_seek_time {
+                max_seek_time - min_seek_time
+            } else {
+                // normalize all negative/invalid values to -1
+                -1
+            };
 
             Some((duration, position))
         } else {
