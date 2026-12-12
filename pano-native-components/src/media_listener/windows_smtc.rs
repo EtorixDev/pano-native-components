@@ -642,11 +642,6 @@ impl SessionTracker {
                 .map(|x| x.duration / 10000)
                 .unwrap_or(-1);
 
-            // check if all of them are invalid/zero
-            if end_time <= 0 && max_seek_time <= 0 && position <= 0 {
-                return None;
-            }
-
             let duration = if end_time >= 0 && start_time >= 0 && end_time > start_time {
                 end_time - start_time
             } else if max_seek_time >= 0 && min_seek_time >= 0 && max_seek_time > min_seek_time {
@@ -655,6 +650,11 @@ impl SessionTracker {
                 // normalize all negative/invalid values to -1
                 -1
             };
+
+            // both invalid/null at the same time = no data
+            if duration <= 0 && position <= 0 {
+                return None;
+            }
 
             Some((duration, position))
         } else {
