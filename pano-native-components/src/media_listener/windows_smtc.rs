@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::mpsc;
-use windows::ApplicationModel::AppInfo;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -18,6 +17,11 @@ use windows::Media::Control::{
 };
 use windows::UI::Notifications::ToastNotification;
 use windows::UI::Notifications::ToastNotificationManager;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_AppsFolder, IShellItem, KF_FLAG_DEFAULT, SHCreateItemInKnownFolder,
+    SIGDN_NORMALDISPLAY,
+};
 use windows::core::HSTRING;
 
 // based on https://github.com/KDE/kdeconnect-kde/blob/master/plugins/mpriscontrol/mpriscontrolplugin-win.cpp
@@ -194,6 +198,20 @@ pub async fn listener(
     Ok(())
 }
 
+fn shell_name(aumid: &str) -> windows::core::Result<String> {
+    unsafe {
+        let item: IShellItem = SHCreateItemInKnownFolder(
+            &FOLDERID_AppsFolder,
+            KF_FLAG_DEFAULT,
+            &HSTRING::from(aumid),
+        )?;
+        let raw = item.GetDisplayName(SIGDN_NORMALDISPLAY)?;
+        let name = raw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(raw.0 as _));
+        Ok(name)
+    }
+}
+
 fn update_sessions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     session_trackers: &mut HashMap<String, SessionTracker>,
@@ -213,15 +231,11 @@ fn update_sessions(
 
         let app_id = app_id_hstring.to_string_lossy();
 
-        if !app_names_cache.contains_key(&app_id) {
-            let app_info = AppInfo::GetFromAppUserModelId(&app_id_hstring);
-            if let Ok(app_info) = app_info
-                && let Ok(display_info) = app_info.DisplayInfo()
-                && let Ok(display_name) = display_info.DisplayName()
-            {
-                let app_name = display_name.try_into().unwrap_or_default();
-                app_names_cache.insert(app_id.clone(), app_name);
-            }
+        if !app_names_cache.contains_key(&app_id)
+            && !app_id.ends_with(".exe") // lookups fail for these
+            && let Ok(name) = shell_name(&app_id)
+        {
+            app_names_cache.insert(app_id.clone(), name);
         };
 
         current_app_ids.insert(app_id);
