@@ -23,6 +23,8 @@ public class PanoNativeComponents {
 
     static native void unmute(String appId);
 
+    static native void needAlbumArtWindows(boolean need);
+
     static native void notify(String title, String body);
 
     static native void setTray(String tooltip, byte[] pngBytes, boolean invert, String[] menuItemIds, String[] menuItemTexts);
@@ -137,6 +139,10 @@ public class PanoNativeComponents {
 
     public static void onMetadataChanged(String appId, String title, String artist, String album, String albumArtist, int trackNumber, long duration, float userRating, String artUrl, String trackUrl) {
         System.out.println("onMetadataChanged: " + appId + ", " + title + ", " + artist + ", " + album + ", " + albumArtist + ", " + trackNumber + ", " + duration + ", " + userRating + ", " + artUrl + ", " + trackUrl);
+    }
+
+    public static void onAlbumArtChanged(String appId, byte[] artBytes) {
+        System.out.println("onAlbumArtChanged: " + appId + ", " + (artBytes == null ? "null" : artBytes.length + " bytes"));
     }
 
     public static void onPlaybackStateChanged(String appId, String state, long position, boolean canSkip, boolean canChangeChannel) {

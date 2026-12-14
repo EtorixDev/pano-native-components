@@ -451,25 +451,40 @@ async fn player_listeners(
         zbus::Result::Ok(())
     };
 
-    let position_listener = async {
-        while let Some(playback_status_changed) = playback_status_changed.next().await {
-            let playback_status = playback_status_changed.get().await.ok();
-            let position = player_proxy
-                .position()
-                .await
-                .map(|x| x / 1000)
-                .unwrap_or(-1);
-            let playback_event = parse_playback_state(
-                playback_status,
-                player_proxy
-                    .cached_can_go_next()
-                    .unwrap_or_default()
-                    .unwrap_or_default(),
-                position,
-            );
-            let _ = OUTGOING_PLAYER_EVENT_TX.get().unwrap().try_send(
-                JniCallback::PlaybackStateChanged(app_id.clone(), playback_event),
-            );
+    let playback_status_listener = async {
+        let mut next_change = playback_status_changed.next().await;
+
+        while let Some(change) = next_change {
+            let status = change.get().await.ok();
+            let poll_interval = if status == Some(PlaybackStatus::Playing) {
+                Duration::from_secs(3)
+            } else {
+                Duration::MAX // not playing: just wait for the next change
+            };
+            let mut last_position: Option<i64> = None;
+
+            next_change = loop {
+                if let Ok(position) = player_proxy.position().await.map(|x| x / 1000) {
+                    if last_position.is_none_or(|last| position != last) {
+                        let can_go_next = player_proxy
+                            .cached_can_go_next()
+                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        let event = parse_playback_state(status, can_go_next, position);
+                        let _ = OUTGOING_PLAYER_EVENT_TX
+                            .get()
+                            .unwrap()
+                            .try_send(JniCallback::PlaybackStateChanged(app_id.clone(), event));
+                    }
+                    last_position = Some(position);
+                }
+
+                if let Ok(change) =
+                    tokio::time::timeout(poll_interval, playback_status_changed.next()).await
+                {
+                    break change;
+                }
+            };
         }
         zbus::Result::Ok(())
     };
@@ -566,7 +581,7 @@ async fn player_listeners(
 
     tokio::try_join!(
         metadata_listener,
-        position_listener,
+        playback_status_listener,
         can_go_next_listener,
         seek_listener,
         incoming_events_listener,
@@ -609,7 +624,10 @@ fn parse_metadata(metadata: HashMap<String, zbus::OwnedVariant>) -> MetadataInfo
         .first()
         .cloned();
 
-    let art_url = metadata.art_url().take_if(|x| x.len() < 1000);
+    // can be base64 img
+    let art_url = metadata
+        .art_url()
+        .take_if(|x| x.len() < crate::media_listener::MAX_ART_BYTES as usize);
 
     MetadataInfo {
         title: metadata.title().unwrap_or_default().to_string(),

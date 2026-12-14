@@ -21,12 +21,12 @@ pub struct PlaybackInfo {
     pub can_change_channel: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct TimelineInfo {
-    pub duration: i64,
-    pub position: i64,
-    pub last_updated: i64,
-}
+// #[derive(Debug, Clone)]
+// pub struct TimelineInfo {
+//     pub duration: i64,
+//     pub position: i64,
+//     pub last_updated: i64,
+// }
 
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -50,6 +50,8 @@ pub enum IncomingEvent {
     Mute(String),
     Unmute(String),
     RefreshSessions,
+    #[cfg(target_os = "windows")]
+    PollAlbumArt,
     Shutdown,
     #[cfg(target_os = "linux")]
     OpenUrl(String),

@@ -114,6 +114,21 @@ pub extern "system" fn Java_com_arn_scrobble_PanoNativeComponents_skip(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_arn_scrobble_PanoNativeComponents_needAlbumArtWindows(
+    _env: EnvUnowned,
+    _class: JClass,
+    need: jboolean,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        media_listener::set_need_album_art(need);
+        if need {
+            send_incoming_event(IncomingEvent::PollAlbumArt);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_arn_scrobble_PanoNativeComponents_mute(
     mut unowned_env: EnvUnowned,
     _class: JClass,
@@ -401,6 +416,21 @@ fn call_java_fn(env: &mut jni::Env, event: &JniCallback) -> Option<bool> {
                     (*can_skip).into(),
                     (*can_change_channel).into(),
                 ],
+            )
+        }
+
+        #[cfg(target_os = "windows")]
+        JniCallback::AlbumArtChanged(app_id, art) => {
+            let app_id = JString::from_str(env, app_id).unwrap();
+            let art = match art {
+                Some(art) => env.byte_array_from_slice(&art.0).unwrap(),
+                None => env.byte_array_from_slice(&[]).unwrap(),
+            };
+            env.call_static_method(
+                class,
+                jni_str!("onAlbumArtChanged"),
+                jni_sig!("(Ljava/lang/String;[B)V"),
+                &[(&app_id).into(), (&art).into()],
             )
         }
 

@@ -1,3 +1,4 @@
+use super::windows_album_art::AlbumArtTracker;
 use crate::file_picker::launch_file_picker;
 use crate::ipc;
 use crate::jni_callback::JniCallback;
@@ -19,15 +20,11 @@ use windows::UI::Notifications::ToastNotification;
 use windows::UI::Notifications::ToastNotificationManager;
 use windows::core::HSTRING;
 
-// static ALBUM_ART_ENABLED: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
-
-// const MAX_ART_BYTES: usize = 1024 * 1024; // 1 MB
-
 // based on https://github.com/KDE/kdeconnect-kde/blob/master/plugins/mpriscontrol/mpriscontrolplugin-win.cpp
 
 static OUTGOING_PLAYER_EVENT_TX: OnceLock<mpsc::Sender<JniCallback>> = OnceLock::new();
 
-fn send_outgoing_event(outgoing_event: JniCallback) {
+pub(super) fn send_outgoing_event(outgoing_event: JniCallback) {
     let tx = OUTGOING_PLAYER_EVENT_TX.get();
 
     log::debug!("Sending outgoing message: {:?}", outgoing_event);
@@ -59,6 +56,7 @@ pub async fn listener(
 
     let mut app_names_cache = HashMap::<String, String>::new();
     let mut session_trackers: HashMap<String, SessionTracker> = HashMap::new();
+    let (art_fetch_tx, mut art_fetch_rx) = mpsc::channel::<Arc<AlbumArtTracker>>(10);
 
     let is_app_allowed = |app_id: &str| -> bool {
         jni_callback(JniCallback::IsAppIdAllowed(app_id.to_string())).unwrap_or(false)
@@ -101,8 +99,15 @@ pub async fn listener(
                         &manager,
                         &mut session_trackers,
                         &mut app_names_cache,
+                        &art_fetch_tx,
                         is_app_allowed,
                     );
+                }
+
+                IncomingEvent::PollAlbumArt => {
+                    for tracker in session_trackers.values() {
+                        tracker.album_art.reset_and_fetch();
+                    }
                 }
 
                 IncomingEvent::Shutdown => {
@@ -160,18 +165,31 @@ pub async fn listener(
         Ok(())
     };
 
+    let art_fetches = async {
+        while let Some(tracker) = art_fetch_rx.recv().await {
+            tokio::task::spawn_local(async move { tracker.fetch_loop().await });
+        }
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+
     // other listeners
     let ipc_commands = ipc::commands_listener(|command: String, arg: String| {
         let event = JniCallback::IpcCallback(command, arg);
         send_outgoing_event(event);
     });
 
-    tokio::try_join!(
-        session_events,
-        ipc_commands,
-        outgoing_events,
-        tray::tray_listener(outgoing_tx_clone)
-    )?;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::try_join!(
+                session_events,
+                ipc_commands,
+                outgoing_events,
+                art_fetches,
+                tray::tray_listener(outgoing_tx_clone)
+            )
+        })
+        .await?;
 
     Ok(())
 }
@@ -180,6 +198,7 @@ fn update_sessions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     session_trackers: &mut HashMap<String, SessionTracker>,
     app_names_cache: &mut HashMap<String, String>,
+    art_fetch_tx: &mpsc::Sender<Arc<AlbumArtTracker>>,
     is_app_allowed: impl Fn(&str) -> bool,
 ) {
     // use a hashset to skip multiple sessions from the same app. Windows has no good way to handle those
@@ -251,7 +270,7 @@ fn update_sessions(
             continue;
         }
 
-        let session_tracker = SessionTracker::new(session);
+        let session_tracker = SessionTracker::new(session, art_fetch_tx.clone());
         session_trackers.insert(app_id.clone(), session_tracker);
     }
 }
@@ -294,6 +313,7 @@ struct SessionTracker {
     playback_info_token: i64,
     media_properties_token: i64,
     timeline_properties_token: i64,
+    album_art: Arc<AlbumArtTracker>,
 }
 
 impl Drop for SessionTracker {
@@ -313,12 +333,20 @@ impl Drop for SessionTracker {
 }
 
 impl SessionTracker {
-    fn new(session: GlobalSystemMediaTransportControlsSession) -> Self {
+    fn new(
+        session: GlobalSystemMediaTransportControlsSession,
+        art_fetch_tx: mpsc::Sender<Arc<AlbumArtTracker>>,
+    ) -> Self {
         let playback_info_cached1 = Arc::new(Mutex::<Option<PlaybackInfo>>::new(None));
         let metadata_info_cached1 = Arc::new(Mutex::<Option<MetadataInfo>>::new(None));
         let timeline_throttle_info1 = Arc::new(Mutex::<ThrottleInfo>::new(ThrottleInfo::default()));
         let sess_id = session_id(&session);
         let id = sess_id.clone();
+        let album_art1 = Arc::new(AlbumArtTracker::new(
+            sess_id.clone(),
+            session.clone(),
+            art_fetch_tx,
+        ));
 
         let metadata_info_cached = metadata_info_cached1.clone();
         let playback_info_cached = playback_info_cached1.clone();
@@ -367,6 +395,7 @@ impl SessionTracker {
         let metadata_info_cached = metadata_info_cached1.clone();
         let playback_info_cached = playback_info_cached1.clone();
         let timeline_throttle_info = timeline_throttle_info1.clone();
+        let album_art = album_art1.clone();
 
         let media_properties_token = session
             .MediaPropertiesChanged(&TypedEventHandler::<
@@ -388,6 +417,8 @@ impl SessionTracker {
                                 ..metadata_info
                             };
                             *metadata_info_guard = Some(metadata_info.clone());
+
+                            album_art.on_metadata(&metadata_info);
 
                             send_outgoing_event(JniCallback::MetadataChanged(
                                 id.clone(),
@@ -466,6 +497,7 @@ impl SessionTracker {
                 duration,
                 ..metadata_info
             };
+            album_art1.on_metadata(&metadata_info);
             metadata_info_cached1
                 .lock()
                 .unwrap()
@@ -490,6 +522,7 @@ impl SessionTracker {
             playback_info_token,
             media_properties_token,
             timeline_properties_token,
+            album_art: album_art1,
         }
     }
 
