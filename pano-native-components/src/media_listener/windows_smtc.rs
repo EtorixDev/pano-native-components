@@ -232,7 +232,7 @@ fn update_sessions(
         let app_id = app_id_hstring.to_string_lossy();
 
         if !app_names_cache.contains_key(&app_id)
-            && !app_id.ends_with(".exe") // lookups fail for these
+            && !app_id.to_lowercase().ends_with(".exe") // lookups fail for these
             && let Ok(name) = shell_name(&app_id)
         {
             app_names_cache.insert(app_id.clone(), name);
