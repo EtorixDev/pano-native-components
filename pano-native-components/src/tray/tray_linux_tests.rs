@@ -110,7 +110,6 @@ async fn watcher(
 ) {
     let (registrations, receiver) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()
-        .unwrap()
         .serve_at(
             "/StatusNotifierWatcher",
             Watcher {
@@ -118,7 +117,6 @@ async fn watcher(
                 restart_before_reply: AtomicBool::new(restart_before_reply),
             },
         )
-        .unwrap()
         .build()
         .await
         .unwrap();

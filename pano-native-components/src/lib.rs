@@ -114,6 +114,21 @@ pub extern "system" fn Java_dev_etorix_panoscrobbler_PanoNativeComponents_skip(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_etorix_panoscrobbler_PanoNativeComponents_needAlbumArtWindows(
+    _env: EnvUnowned,
+    _class: JClass,
+    need: jboolean,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        media_listener::set_need_album_art(need);
+        if need {
+            send_incoming_event(IncomingEvent::PollAlbumArt);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_etorix_panoscrobbler_PanoNativeComponents_mute(
     mut unowned_env: EnvUnowned,
     _class: JClass,
@@ -198,7 +213,7 @@ pub extern "system" fn Java_dev_etorix_panoscrobbler_PanoNativeComponents_setTra
             });
             Ok(())
         })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -360,6 +375,7 @@ fn call_java_fn(env: &mut jni::Env, event: &JniCallback) -> Option<bool> {
                 album_artist,
                 track_number,
                 duration,
+                user_rating,
                 art_url,
                 track_url,
             },
@@ -374,8 +390,8 @@ fn call_java_fn(env: &mut jni::Env, event: &JniCallback) -> Option<bool> {
             env.call_static_method(
                 class,
                 jni_str!("onMetadataChanged"),
-                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IJLjava/lang/String;Ljava/lang/String;)V"),
-                &[(&app_id).into(), (&title).into(), (&artist).into(), (&album).into(), (&album_artist).into(), (*track_number).into(), (*duration).into(), (&art_url).into(), (&track_url).into(),],
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IJFLjava/lang/String;Ljava/lang/String;)V"),
+                &[(&app_id).into(), (&title).into(), (&artist).into(), (&album).into(), (&album_artist).into(), (*track_number).into(), (*duration).into(), (*user_rating).into(), (&art_url).into(), (&track_url).into(),],
             )
         }
         JniCallback::PlaybackStateChanged(
@@ -400,6 +416,21 @@ fn call_java_fn(env: &mut jni::Env, event: &JniCallback) -> Option<bool> {
                     (*can_skip).into(),
                     (*can_change_channel).into(),
                 ],
+            )
+        }
+
+        #[cfg(target_os = "windows")]
+        JniCallback::AlbumArtChanged(app_id, art) => {
+            let app_id = JString::from_str(env, app_id).unwrap();
+            let art = match art {
+                Some(art) => env.byte_array_from_slice(&art.0).unwrap(),
+                None => env.byte_array_from_slice(&[]).unwrap(),
+            };
+            env.call_static_method(
+                class,
+                jni_str!("onAlbumArtChanged"),
+                jni_sig!("(Ljava/lang/String;[B)V"),
+                &[(&app_id).into(), (&art).into()],
             )
         }
 
@@ -481,9 +512,16 @@ pub extern "system" fn Java_dev_etorix_panoscrobbler_PanoNativeComponents_startE
                     Ok(call_java_fn(env, &event))
                 })
                 .unwrap_or(None)
-            }) {
-                log::error!("Error listening for media: {e}");
+            }) && e
+                .downcast_ref::<media_listener::ShutdownListenerError>()
+                .is_none()
+            {
+                log::error!("Event loop error: {e}");
             }
+
+            #[cfg(target_os = "windows")]
+            tray::drop_tray();
+
             Ok(())
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -585,7 +623,7 @@ pub extern "system" fn Java_dev_etorix_panoscrobbler_PanoNativeComponents_fileCh
             send_incoming_event(event);
             Ok(())
         })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -638,6 +676,6 @@ pub extern "system" fn Java_dev_etorix_panoscrobbler_PanoNativeComponents_openUr
 
                 Ok(())
             })
-            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     }
 }

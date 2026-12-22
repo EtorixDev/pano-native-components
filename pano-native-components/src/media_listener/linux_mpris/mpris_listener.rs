@@ -1,5 +1,19 @@
-use std::{collections::HashMap, str::FromStr, sync::OnceLock, time::Duration};
+use std::{collections::HashMap, sync::OnceLock, time::Duration};
 
+use crate::media_listener::ShutdownListenerError;
+use crate::{
+    INCOMING_PLAYER_EVENT_TX, file_picker, ipc,
+    jni_callback::JniCallback,
+    media_events::{IncomingEvent, MetadataInfo, PlaybackInfo, PlaybackState, SessionInfo},
+    media_listener::linux_mpris::{
+        autostart,
+        media_player2::MediaPlayer2Proxy,
+        notifications::NotificationsProxy,
+        player::{PlaybackStatus, PlayerProxy},
+    },
+    myutils,
+};
+use crate::{media_listener::linux_mpris::metadata::Metadata, tray};
 use ashpd::desktop::{
     Icon,
     notification::{DisplayHint, Notification, NotificationProxy, Priority},
@@ -17,33 +31,9 @@ use tokio::{
 use zbus::{
     Connection,
     fdo::{DBusProxy, NameOwnerChangedArgs},
-    zvariant::{self},
 };
-
-use crate::{
-    INCOMING_PLAYER_EVENT_TX, file_picker, ipc,
-    jni_callback::JniCallback,
-    media_events::{IncomingEvent, MetadataInfo, PlaybackInfo, PlaybackState, SessionInfo},
-    media_listener::linux_mpris::{
-        autostart, media_player2::MediaPlayer2Proxy, notifications::NotificationsProxy,
-        player::PlayerProxy,
-    },
-    myutils,
-};
-use crate::{media_listener::linux_mpris::metadata::Metadata, tray};
 
 const MPRIS2_PREFIX: &str = "org.mpris.MediaPlayer2.";
-
-#[derive(Debug)]
-pub struct ShutdownListenerError {}
-
-impl std::error::Error for ShutdownListenerError {}
-
-impl std::fmt::Display for ShutdownListenerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MPRIS listener is shutting down")
-    }
-}
 
 struct PlayerListenerHandle {
     join_handle: JoinHandle<zbus::Result<()>>,
@@ -51,7 +41,11 @@ struct PlayerListenerHandle {
 }
 
 async fn get_identity(connection: &Connection, dbus_name: &str) -> String {
-    let media_player2_proxy = match MediaPlayer2Proxy::new(connection, dbus_name).await {
+    let media_player2_proxy = match MediaPlayer2Proxy::builder(connection)
+        .destination(dbus_name)
+        .build()
+        .await
+    {
         Ok(proxy) => proxy,
         Err(_) => return String::new(),
     };
@@ -197,7 +191,7 @@ pub async fn listener(
                     dbus_names_to_identities.write().await.clear();
 
                     // produce some error to stop the tasks
-                    return Result::Err(ShutdownListenerError {});
+                    return Err(Box::new(ShutdownListenerError {}) as Box<dyn std::error::Error>);
                 }
 
                 IncomingEvent::LaunchFilePicker(
@@ -364,25 +358,16 @@ pub async fn listener(
 
     let theme_observer = myutils::observe_theme_changes(outgoing_tx);
 
-    let exit_res = tokio::try_join!(
+    tokio::try_join!(
         incoming_events.map_err(Into::into),
         mpris_events.map_err(Into::into),
         ipc_commands,
         tray,
         outgoing_events,
         theme_observer,
-    );
+    )?;
 
-    match exit_res {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            if e.downcast_ref::<ShutdownListenerError>().is_some() {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        }
-    }
+    Ok(())
 }
 
 async fn player_listeners(
@@ -392,7 +377,7 @@ async fn player_listeners(
 ) -> zbus::Result<()> {
     let player_proxy = PlayerProxy::builder(&connection)
         .uncached_properties(&["Position"])
-        .destination(app_id.clone())?
+        .destination(app_id.clone())
         .build()
         .await?;
 
@@ -408,7 +393,7 @@ async fn player_listeners(
         .unwrap()
         .try_send(JniCallback::MetadataChanged(app_id.clone(), metadata_event));
 
-    let playback_status = player_proxy.playback_status().await.unwrap_or_default();
+    let playback_status = player_proxy.playback_status().await.ok();
     let can_go_next = player_proxy.can_go_next().await.unwrap_or_default();
     let position = player_proxy
         .position()
@@ -456,7 +441,7 @@ async fn player_listeners(
             }
 
             let playback_event =
-                parse_playback_state(playback_status.unwrap(), can_go_next.unwrap(), position);
+                parse_playback_state(playback_status, can_go_next.unwrap(), position);
 
             let _ = OUTGOING_PLAYER_EVENT_TX.get().unwrap().try_send(
                 JniCallback::PlaybackStateChanged(app_id.clone(), playback_event),
@@ -466,25 +451,52 @@ async fn player_listeners(
         zbus::Result::Ok(())
     };
 
-    let position_listener = async {
-        while let Some(playback_status_changed) = playback_status_changed.next().await {
-            let playback_status = playback_status_changed.get().await.unwrap_or_default();
-            let position = player_proxy
-                .position()
-                .await
-                .map(|x| x / 1000)
-                .unwrap_or(-1);
-            let playback_event = parse_playback_state(
-                playback_status,
-                player_proxy
-                    .cached_can_go_next()
-                    .unwrap_or_default()
-                    .unwrap_or_default(),
-                position,
-            );
-            let _ = OUTGOING_PLAYER_EVENT_TX.get().unwrap().try_send(
-                JniCallback::PlaybackStateChanged(app_id.clone(), playback_event),
-            );
+    let playback_status_listener = async {
+        let mut next_change = playback_status_changed.next().await;
+
+        while let Some(change) = next_change {
+            let status = change.get().await.ok();
+            let poll_interval = if status == Some(PlaybackStatus::Playing) {
+                Duration::from_secs(3)
+            } else {
+                Duration::MAX // not playing: just wait for the next change
+            };
+            let mut emitted = false;
+            let mut last_position: Option<i64> = None;
+
+            next_change = loop {
+                let position = player_proxy.position().await.map(|x| x / 1000).ok();
+                let should_emit = if !emitted {
+                    true
+                } else if let Some(pos) = position {
+                    last_position.is_none_or(|last| pos != last)
+                } else {
+                    false
+                };
+
+                if should_emit {
+                    let can_go_next = player_proxy
+                        .cached_can_go_next()
+                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    let event = parse_playback_state(status, can_go_next, position.unwrap_or(-1));
+                    let _ = OUTGOING_PLAYER_EVENT_TX
+                        .get()
+                        .unwrap()
+                        .try_send(JniCallback::PlaybackStateChanged(app_id.clone(), event));
+                    emitted = true;
+                }
+
+                if let Some(pos) = position {
+                    last_position = Some(pos);
+                }
+
+                if let Ok(change) =
+                    tokio::time::timeout(poll_interval, playback_status_changed.next()).await
+                {
+                    break change;
+                }
+            };
         }
         zbus::Result::Ok(())
     };
@@ -498,10 +510,7 @@ async fn player_listeners(
                 .map(|x| x / 1000)
                 .unwrap_or(-1);
             let playback_event = parse_playback_state(
-                player_proxy
-                    .cached_playback_status()
-                    .unwrap_or_default()
-                    .unwrap_or_default(),
+                player_proxy.cached_playback_status().unwrap_or_default(),
                 can_go_next,
                 position,
             );
@@ -517,10 +526,7 @@ async fn player_listeners(
 
             let emit_position = |position: i64| {
                 let playback_event = parse_playback_state(
-                    player_proxy
-                        .cached_playback_status()
-                        .unwrap_or_default()
-                        .unwrap_or_default(),
+                    player_proxy.cached_playback_status().unwrap_or_default(),
                     player_proxy
                         .cached_can_go_next()
                         .unwrap_or_default()
@@ -537,13 +543,13 @@ async fn player_listeners(
                     continue;
                 };
 
-                let mut latest_position = *seek_args.Position() / 1000;
+                let mut latest_position = *seek_args.position() / 1000;
 
                 loop {
                     match timeout(debounce_duration, seek_changed.next()).await {
                         Ok(Some(next_signal)) => {
                             if let Ok(next_args) = next_signal.args() {
-                                latest_position = *next_args.Position() / 1000;
+                                latest_position = *next_args.position() / 1000;
                             }
                             continue;
                         }
@@ -587,7 +593,7 @@ async fn player_listeners(
 
     tokio::try_join!(
         metadata_listener,
-        position_listener,
+        playback_status_listener,
         can_go_next_listener,
         seek_listener,
         incoming_events_listener,
@@ -620,7 +626,7 @@ fn stop_tracking_player(handle: Option<PlayerListenerHandle>) {
     }
 }
 
-fn parse_metadata(metadata: HashMap<String, zvariant::OwnedValue>) -> MetadataInfo {
+fn parse_metadata(metadata: HashMap<String, zbus::OwnedVariant>) -> MetadataInfo {
     let metadata = Metadata::from(metadata);
 
     let first_artist = metadata.artists().unwrap_or_default().first().cloned();
@@ -630,7 +636,10 @@ fn parse_metadata(metadata: HashMap<String, zvariant::OwnedValue>) -> MetadataIn
         .first()
         .cloned();
 
-    let art_url = metadata.art_url().take_if(|x| x.len() < 1000);
+    // can be base64 img
+    let art_url = metadata
+        .art_url()
+        .take_if(|x| x.len() < crate::media_listener::MAX_ART_BYTES as usize);
 
     MetadataInfo {
         title: metadata.title().unwrap_or_default().to_string(),
@@ -642,13 +651,23 @@ fn parse_metadata(metadata: HashMap<String, zvariant::OwnedValue>) -> MetadataIn
             .length()
             .map(|x| x.as_millis().try_into().unwrap_or(-1))
             .unwrap_or(-1),
+        user_rating: metadata.user_rating().unwrap_or(-1.0) as f32,
         art_url: art_url.unwrap_or_default().to_string(),
         track_url: metadata.url().unwrap_or_default().to_string(),
     }
 }
 
-fn parse_playback_state(playback_status: String, can_go_next: bool, position: i64) -> PlaybackInfo {
-    let playback_status = PlaybackState::from_str(&playback_status).unwrap_or(PlaybackState::Other);
+fn parse_playback_state(
+    playback_status: Option<PlaybackStatus>,
+    can_go_next: bool,
+    position: i64,
+) -> PlaybackInfo {
+    let playback_status = match playback_status {
+        Some(PlaybackStatus::Playing) => PlaybackState::Playing,
+        Some(PlaybackStatus::Paused) => PlaybackState::Paused,
+        Some(PlaybackStatus::Stopped) => PlaybackState::Stopped,
+        _ => PlaybackState::Other,
+    };
 
     PlaybackInfo {
         state: playback_status,

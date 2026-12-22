@@ -1,3 +1,4 @@
+use super::windows_album_art::AlbumArtTracker;
 use crate::file_picker::launch_file_picker;
 use crate::ipc;
 use crate::jni_callback::JniCallback;
@@ -7,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::mpsc;
-use windows::ApplicationModel::AppInfo;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -17,17 +17,18 @@ use windows::Media::Control::{
 };
 use windows::UI::Notifications::ToastNotification;
 use windows::UI::Notifications::ToastNotificationManager;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_AppsFolder, IShellItem, KF_FLAG_DEFAULT, SHCreateItemInKnownFolder,
+    SIGDN_NORMALDISPLAY,
+};
 use windows::core::HSTRING;
-
-// static ALBUM_ART_ENABLED: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
-
-// const MAX_ART_BYTES: usize = 1024 * 1024; // 1 MB
 
 // based on https://github.com/KDE/kdeconnect-kde/blob/master/plugins/mpriscontrol/mpriscontrolplugin-win.cpp
 
 static OUTGOING_PLAYER_EVENT_TX: OnceLock<mpsc::Sender<JniCallback>> = OnceLock::new();
 
-fn send_outgoing_event(outgoing_event: JniCallback) {
+pub(super) fn send_outgoing_event(outgoing_event: JniCallback) {
     let tx = OUTGOING_PLAYER_EVENT_TX.get();
 
     log::debug!("Sending outgoing message: {:?}", outgoing_event);
@@ -59,6 +60,7 @@ pub async fn listener(
 
     let mut app_names_cache = HashMap::<String, String>::new();
     let mut session_trackers: HashMap<String, SessionTracker> = HashMap::new();
+    let (art_fetch_tx, mut art_fetch_rx) = mpsc::channel::<Arc<AlbumArtTracker>>(10);
 
     let is_app_allowed = |app_id: &str| -> bool {
         jni_callback(JniCallback::IsAppIdAllowed(app_id.to_string())).unwrap_or(false)
@@ -101,8 +103,15 @@ pub async fn listener(
                         &manager,
                         &mut session_trackers,
                         &mut app_names_cache,
+                        &art_fetch_tx,
                         is_app_allowed,
                     );
+                }
+
+                IncomingEvent::PollAlbumArt => {
+                    for tracker in session_trackers.values() {
+                        tracker.album_art.reset_and_fetch();
+                    }
                 }
 
                 IncomingEvent::Shutdown => {
@@ -113,7 +122,10 @@ pub async fn listener(
                     app_names_cache.clear();
                     session_trackers.clear();
 
-                    break;
+                    // produce some error to stop the tasks
+                    return Err(
+                        Box::new(super::ShutdownListenerError {}) as Box<dyn std::error::Error>
+                    );
                 }
 
                 IncomingEvent::Notification(title, body) => {
@@ -157,26 +169,54 @@ pub async fn listener(
         Ok(())
     };
 
+    let art_fetches = async {
+        while let Some(tracker) = art_fetch_rx.recv().await {
+            tokio::task::spawn_local(async move { tracker.fetch_loop().await });
+        }
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+
     // other listeners
     let ipc_commands = ipc::commands_listener(|command: String, arg: String| {
         let event = JniCallback::IpcCallback(command, arg);
         send_outgoing_event(event);
     });
 
-    tokio::try_join!(
-        session_events,
-        ipc_commands,
-        outgoing_events,
-        tray::tray_listener(outgoing_tx_clone)
-    )?;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::try_join!(
+                session_events,
+                ipc_commands,
+                outgoing_events,
+                art_fetches,
+                tray::tray_listener(outgoing_tx_clone)
+            )
+        })
+        .await?;
 
     Ok(())
+}
+
+fn shell_name(aumid: &str) -> windows::core::Result<String> {
+    unsafe {
+        let item: IShellItem = SHCreateItemInKnownFolder(
+            &FOLDERID_AppsFolder,
+            KF_FLAG_DEFAULT,
+            &HSTRING::from(aumid),
+        )?;
+        let raw = item.GetDisplayName(SIGDN_NORMALDISPLAY)?;
+        let name = raw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(raw.0 as _));
+        Ok(name)
+    }
 }
 
 fn update_sessions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     session_trackers: &mut HashMap<String, SessionTracker>,
     app_names_cache: &mut HashMap<String, String>,
+    art_fetch_tx: &mpsc::Sender<Arc<AlbumArtTracker>>,
     is_app_allowed: impl Fn(&str) -> bool,
 ) {
     // use a hashset to skip multiple sessions from the same app. Windows has no good way to handle those
@@ -189,17 +229,13 @@ fn update_sessions(
             .SourceAppUserModelId()
             .expect("Failed to get app ID");
 
-        let app_id = app_id_hstring.to_string();
+        let app_id = app_id_hstring.to_string_lossy();
 
-        if !app_names_cache.contains_key(&app_id) {
-            let app_info = AppInfo::GetFromAppUserModelId(&app_id_hstring);
-            if let Ok(app_info) = app_info
-                && let Ok(display_info) = app_info.DisplayInfo()
-                && let Ok(display_name) = display_info.DisplayName()
-            {
-                let app_name = display_name.to_string();
-                app_names_cache.insert(app_id.clone(), app_name);
-            }
+        if !app_names_cache.contains_key(&app_id)
+            && !app_id.to_lowercase().ends_with(".exe") // lookups fail for these
+            && let Ok(name) = shell_name(&app_id)
+        {
+            app_names_cache.insert(app_id.clone(), name);
         };
 
         current_app_ids.insert(app_id);
@@ -248,7 +284,7 @@ fn update_sessions(
             continue;
         }
 
-        let session_tracker = SessionTracker::new(session);
+        let session_tracker = SessionTracker::new(session, art_fetch_tx.clone());
         session_trackers.insert(app_id.clone(), session_tracker);
     }
 }
@@ -257,7 +293,7 @@ fn session_id(session: &GlobalSystemMediaTransportControlsSession) -> String {
     session
         .SourceAppUserModelId()
         .expect("Failed to get AUMID")
-        .to_string()
+        .to_string_lossy()
     // let ptr = session.as_raw() as *const () as usize;
     // format!("{:X}", ptr)
 }
@@ -291,6 +327,7 @@ struct SessionTracker {
     playback_info_token: i64,
     media_properties_token: i64,
     timeline_properties_token: i64,
+    album_art: Arc<AlbumArtTracker>,
 }
 
 impl Drop for SessionTracker {
@@ -310,12 +347,20 @@ impl Drop for SessionTracker {
 }
 
 impl SessionTracker {
-    fn new(session: GlobalSystemMediaTransportControlsSession) -> Self {
+    fn new(
+        session: GlobalSystemMediaTransportControlsSession,
+        art_fetch_tx: mpsc::Sender<Arc<AlbumArtTracker>>,
+    ) -> Self {
         let playback_info_cached1 = Arc::new(Mutex::<Option<PlaybackInfo>>::new(None));
         let metadata_info_cached1 = Arc::new(Mutex::<Option<MetadataInfo>>::new(None));
         let timeline_throttle_info1 = Arc::new(Mutex::<ThrottleInfo>::new(ThrottleInfo::default()));
         let sess_id = session_id(&session);
         let id = sess_id.clone();
+        let album_art1 = Arc::new(AlbumArtTracker::new(
+            sess_id.clone(),
+            session.clone(),
+            art_fetch_tx,
+        ));
 
         let metadata_info_cached = metadata_info_cached1.clone();
         let playback_info_cached = playback_info_cached1.clone();
@@ -364,6 +409,7 @@ impl SessionTracker {
         let metadata_info_cached = metadata_info_cached1.clone();
         let playback_info_cached = playback_info_cached1.clone();
         let timeline_throttle_info = timeline_throttle_info1.clone();
+        let album_art = album_art1.clone();
 
         let media_properties_token = session
             .MediaPropertiesChanged(&TypedEventHandler::<
@@ -385,6 +431,8 @@ impl SessionTracker {
                                 ..metadata_info
                             };
                             *metadata_info_guard = Some(metadata_info.clone());
+
+                            album_art.on_metadata(&metadata_info);
 
                             send_outgoing_event(JniCallback::MetadataChanged(
                                 id.clone(),
@@ -463,6 +511,7 @@ impl SessionTracker {
                 duration,
                 ..metadata_info
             };
+            album_art1.on_metadata(&metadata_info);
             metadata_info_cached1
                 .lock()
                 .unwrap()
@@ -487,6 +536,7 @@ impl SessionTracker {
             playback_info_token,
             media_properties_token,
             timeline_properties_token,
+            album_art: album_art1,
         }
     }
 
@@ -559,16 +609,26 @@ impl SessionTracker {
         if let Ok(media_properties_async) = session.TryGetMediaPropertiesAsync()
             && let Ok(media_properties) = media_properties_async.join()
         {
-            let title = media_properties.Title().unwrap_or_default().to_string();
-            let artist = media_properties.Artist().unwrap_or_default().to_string();
+            let title = media_properties
+                .Title()
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or_default();
+            let artist = media_properties
+                .Artist()
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or_default();
             let album = media_properties
                 .AlbumTitle()
                 .unwrap_or_default()
-                .to_string();
+                .try_into()
+                .unwrap_or_default();
             let album_artist = media_properties
                 .AlbumArtist()
                 .unwrap_or_default()
-                .to_string();
+                .try_into()
+                .unwrap_or_default();
             let track_number = media_properties.TrackNumber().unwrap_or_default();
 
             // get the existing duration if available
@@ -580,8 +640,11 @@ impl SessionTracker {
                 album_artist,
                 track_number,
                 duration: -1, // this will be updated later from timeline properties
-                art_url: String::new(), // not used on windows
-                track_url: String::new(), // not used on windows
+
+                // not used on windows
+                user_rating: -1.0,
+                art_url: String::new(),
+                track_url: String::new(),
             };
             Some(metadata_info)
         } else {
@@ -594,34 +657,51 @@ impl SessionTracker {
         session: &GlobalSystemMediaTransportControlsSession,
     ) -> Option<(i64, i64)> {
         // check for LastUpdatedTime as players that don't report timeline properties return an Ok() but everything is 0
+        // ?? LastUpdatedTime: -11644473600000ms
         if let Ok(timeline_properties) = session.GetTimelineProperties()
             && timeline_properties
                 .LastUpdatedTime()
                 .unwrap_or_default()
-                .UniversalTime
-                != 0
+                .universal_time
+                > 0
         {
             // Duration is in ns, convert to ms
             // some players dont report timeline properties, handle that with -1
             let end_time = timeline_properties
                 .EndTime()
-                .map(|x| x.Duration / 10000)
+                .map(|x| x.duration / 10000)
                 .unwrap_or(-1);
             let start_time = timeline_properties
                 .StartTime()
-                .map(|x| x.Duration / 10000)
+                .map(|x| x.duration / 10000)
                 .unwrap_or(-1);
-
-            let duration = if end_time == -1 || start_time == -1 {
-                -1
-            } else {
-                end_time - start_time
-            };
+            let min_seek_time = timeline_properties
+                .MinSeekTime()
+                .map(|x| x.duration / 10000)
+                .unwrap_or(-1);
+            let max_seek_time = timeline_properties
+                .MaxSeekTime()
+                .map(|x| x.duration / 10000)
+                .unwrap_or(-1);
 
             let position = timeline_properties
                 .Position()
-                .map(|x| x.Duration / 10000)
+                .map(|x| x.duration / 10000)
                 .unwrap_or(-1);
+
+            let duration = if end_time >= 0 && start_time >= 0 && end_time > start_time {
+                end_time - start_time
+            } else if max_seek_time >= 0 && min_seek_time >= 0 && max_seek_time > min_seek_time {
+                max_seek_time - min_seek_time
+            } else {
+                // normalize all negative/invalid values to -1
+                -1
+            };
+
+            // both invalid/null at the same time = no data
+            if duration <= 0 && position <= 0 {
+                return None;
+            }
 
             Some((duration, position))
         } else {
